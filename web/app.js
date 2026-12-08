@@ -106,31 +106,42 @@ function cajitas(n, max) {
   return `<span class="cajitas">${h}</span>`;
 }
 
+/** Cola de espera dentro de una celda de la tabla (solo existe con Lock). */
+function htmlColaMini(estado) {
+  if (!estado.cola || !estado.cola.length) return "";
+  const fichas = estado.cola.map((c) => `<span class="ficha-cola">${esc(c)}</span>`).join("");
+  return `<span class="cola-mini" title="Cola de espera (el primero de la izquierda entra primero)">Cola: ${fichas}</span>`;
+}
+
 /** Estado del recurso en una celda de la tabla. */
 function htmlEstado(estado, tipo) {
   if (tipo === "basico") {
     const n = estado.conexiones_activas, max = estado.max;
     const exceso = n > max ? ` <span class="etiqueta mal">SOBRECUPO +${n - max}</span>` : "";
-    return `<span class="estado ${n > max ? "mal" : ""}">${cajitas(n, max)} <b>${n}/${max}</b>${exceso}</span>`;
+    return `<span class="estado ${n > max ? "mal" : ""}">${cajitas(n, max)} <b>${n}/${max}</b>${exceso}${htmlColaMini(estado)}</span>`;
   }
   const slots = estado.slots.map((c, i) =>
     `<span class="slot ${c ? "" : "vacio"}" title="Slot ${i}">${c ? esc(c) : "--"}</span>`).join("");
-  return `<span class="estado">${slots} <span class="mb">${estado.total_mb} MB</span></span>`;
+  return `<span class="estado">${slots} <span class="mb">${estado.total_mb} MB</span>${htmlColaMini(estado)}</span>`;
 }
 
 function textoEstado(estado, tipo) {
-  if (tipo === "basico") return `conexiones_activas = ${estado.conexiones_activas}`;
-  return `[${estado.slots.map((c) => c || "--").join("|")}] · ${estado.total_mb} MB`;
+  const cola = estado.cola ? ` · cola [${estado.cola.join(", ")}]` : "";
+  if (tipo === "basico") return `conexiones_activas = ${estado.conexiones_activas}${cola}`;
+  return `[${estado.slots.map((c) => c || "--").join("|")}] · ${estado.total_mb} MB${cola}`;
 }
 
 function estadoInicial(r) {
-  return r.tipo === "basico"
+  const inicial = r.tipo === "basico"
     ? { conexiones_activas: 0, max: r.capacidad }
     : { slots: Array(r.capacidad).fill(null), total_mb: 0, max: r.capacidad };
+  if (r.con_sync) inicial.cola = [];
+  return inicial;
 }
 
 function claseEvento(e, r) {
   if (e.pisado_a) return "mal";
+  if (e.evento === "en_cola") return "cola";
   if (e.evento === "entra") {
     const usando = r.tipo === "basico" ? e.despues.conexiones_activas : e.dentro;
     return usando > r.capacidad ? "mal" : "ok";
@@ -174,11 +185,38 @@ function dibujarRecurso(r, estado, evento, mbReales) {
           <b class="${dentro > cap ? "txt-mal" : ""}">${dentro}/${cap}</b></div>
       </div>`;
   }
+  if (estado.cola) html += htmlColaGrande(estado.cola, evento);
   html += evento
     ? `<div class="ultimo">Última operación: <b>Hilo ${evento.hilo_id}</b> (cliente ${esc(evento.cliente)}) ` +
       `solicitó <b>${esc(evento.operacion)}</b> → ${etiquetaResultado(evento, r)}</div>`
     : `<div class="ultimo">Se lanzan ${r.clientes} hilos al mismo tiempo…</div>`;
   $("#recurso-vivo").innerHTML = html;
+}
+
+/** Panel "Cola de espera" del recurso en vivo (servidores con Lock). */
+function htmlColaGrande(cola, evento) {
+  const recien = evento && evento.evento === "en_cola" ? evento.cliente : null;
+  const salio = evento && evento.desde_cola ? evento.cliente : null;
+  const fichas = cola.length
+    ? cola.map((c, i) => `<div class="persona-cola ${c === recien ? "nueva" : ""}">
+        <span>${i === 0 ? "1º — sigue" : `${i + 1}º`}</span><b>${esc(c)}</b></div>`).join("")
+    : `<div class="cola-vacia">Vacía: nadie está esperando</div>`;
+  const pasa = evento && evento.pasa_a ? evento : null;
+  let aviso = "";
+  if (salio) {
+    aviso = `⬆ ${esc(salio)} salió de la cola y entró al servidor` +
+      (evento.recibe_de ? ` en el lugar que dejó ${esc(evento.recibe_de)}` : "");
+  } else if (pasa) {
+    aviso = `↪ ${esc(pasa.cliente)} terminó y le pasa su lugar a ${esc(pasa.pasa_a)}, el primero de la cola`;
+  } else if (recien) {
+    aviso = `⬇ ${esc(recien)} encontró el servidor lleno y se formó en la cola`;
+  }
+  if (aviso) aviso = `<div class="cola-aviso">${aviso}</div>`;
+  return `<div class="cola-panel">
+      <div class="recurso-titulo">Cola de espera (<code>cola_espera</code>, FIFO: el primero en llegar es el primero en entrar)</div>
+      <div class="fila-cola"><span class="puerta">Servidor ⬅</span>${fichas}</div>
+      ${aviso}
+    </div>`;
 }
 
 function agregarFila(e, i, r) {
@@ -239,9 +277,15 @@ function mostrarResultado(r) {
   const m = [
     ["Límite del servidor", cap, false],
     ["Máximo de clientes a la vez", r.pico, r.pico > cap],
-    ["Clientes atendidos", r.admitidos, false],
-    ["Clientes rechazados", r.rechazados, false],
+    ["Clientes atendidos", `${r.admitidos} de ${r.clientes}`, r.no_atendidos > 0],
   ];
+  if (r.con_sync) {
+    m.push(["Esperaron en la cola", r.encolados, false],
+      ["Largo máximo de la cola", r.pico_cola, false],
+      ["Espera más larga en la cola", `${r.espera_max.toFixed(2)} s`, false]);
+  } else if (r.rechazados) {
+    m.push(["Clientes rechazados", r.rechazados, true]);
+  }
   if (r.tipo === "complejo") {
     m.push(["Clientes que pisaron a otro", r.pisados, r.pisados > 0],
       ["MB descargados de verdad", `${r.mb_reales} MB`, false],
@@ -281,33 +325,50 @@ function htmlLineaTiempo(r) {
   const pct = (t) => `${((t / tMax) * 100).toFixed(2)}%`;
   const cap = r.capacidad;
 
-  // --- gráfico de ocupación (escalera) ---
-  const cambios = ev.filter((e) => e.evento === "entra" || e.evento === "sale")
-    .slice().sort((a, b) => a.t - b.t);
-  const yMax = Math.max(cap, r.pico) + 1;
-  const y = (v) => (100 - (v / yMax) * 100).toFixed(2);
+  // --- gráfico en escalera: cuánto vale un contador a lo largo del tiempo ---
   const x = (t) => ((t / tMax) * 1000).toFixed(1);
-  let actual = 0, puntos = `0,100`;
-  for (const e of cambios) {
-    puntos += ` ${x(e.t)},${y(actual)}`;
-    actual += e.evento === "entra" ? 1 : -1;
-    puntos += ` ${x(e.t)},${y(actual)}`;
+  function escalera(cambios, yMax, colorVar, extra) {
+    const y = (v) => (100 - (v / yMax) * 100).toFixed(2);
+    let actual = 0, puntos = `0,100`;
+    for (const [t, delta] of cambios.sort((a, b) => a[0] - b[0])) {
+      puntos += ` ${x(t)},${y(actual)}`;
+      actual += delta;
+      puntos += ` ${x(t)},${y(actual)}`;
+    }
+    puntos += ` 1000,${y(actual)} 1000,100`;
+    return `<svg viewBox="0 0 1000 100" preserveAspectRatio="none">${extra ? extra(y) : ""}
+      <polygon points="${puntos}" fill="${colorVar}" fill-opacity=".35" stroke="${colorVar}"
+               stroke-width="2" vector-effect="non-scaling-stroke"></polygon></svg>`;
   }
-  puntos += ` 1000,${y(actual)} 1000,100`;
-  const grafico = `
+
+  // Clientes usando el servidor a la vez, con la línea del límite
+  const usoCambios = ev.filter((e) => e.evento === "entra" || e.evento === "sale")
+    .map((e) => [e.t, e.evento === "entra" ? 1 : -1]);
+  const yMaxUso = Math.max(cap, r.pico) + 1;
+  const yLimite = (100 - (cap / yMaxUso) * 100).toFixed(2);
+  const limite = (y) => `
+    <rect x="0" y="0" width="1000" height="${y(cap)}" fill="var(--mal-fondo)"></rect>
+    <line x1="0" x2="1000" y1="${y(cap)}" y2="${y(cap)}" stroke="var(--mal)" stroke-width="2"
+          stroke-dasharray="6 4" vector-effect="non-scaling-stroke"></line>`;
+  let grafico = `
     <div class="lt-fila">
-      <div class="lt-nombre">A la vez<small>máx. ${r.pico} / límite ${cap}</small></div>
+      <div class="lt-nombre">En el servidor<small>máx. ${r.pico} / límite ${cap}</small></div>
       <div class="lt-pista grafico">
-        <svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-label="Clientes usando el servidor a la vez">
-          <rect x="0" y="0" width="1000" height="${y(cap)}" fill="var(--mal-fondo)"></rect>
-          <polygon points="${puntos}" fill="var(--info)" fill-opacity=".35" stroke="var(--info)"
-                   stroke-width="2" vector-effect="non-scaling-stroke"></polygon>
-          <line x1="0" x2="1000" y1="${y(cap)}" y2="${y(cap)}" stroke="var(--mal)" stroke-width="2"
-                stroke-dasharray="6 4" vector-effect="non-scaling-stroke"></line>
-        </svg>
-        <span class="lt-limite" style="top:calc(${y(cap)}% - 16px)">límite ${cap}</span>
+        ${escalera(usoCambios, yMaxUso, "var(--info)", limite)}
+        <span class="lt-limite" style="top:calc(${yLimite}% - 16px)">límite ${cap}</span>
       </div>
     </div>`;
+
+  // Largo de la cola de espera a lo largo del tiempo (solo con Lock)
+  if (r.con_sync && r.encolados) {
+    const colaCambios = ev.filter((e) => e.evento === "en_cola" || e.desde_cola)
+      .map((e) => [e.t, e.evento === "en_cola" ? 1 : -1]);
+    grafico += `
+      <div class="lt-fila">
+        <div class="lt-nombre">En la cola<small>máx. ${r.pico_cola} esperando</small></div>
+        <div class="lt-pista grafico chico">${escalera(colaCambios, r.pico_cola + 1, "var(--cola)")}</div>
+      </div>`;
+  }
 
   // --- una fila por cliente / hilo ---
   const porCliente = new Map();
@@ -322,21 +383,29 @@ function htmlLineaTiempo(r) {
   let filas = "";
   for (const c of clientes) {
     const lista = porCliente.get(c);
-    const pedir = lista.find((e) => e.operacion === "CONECTAR" || e.operacion === "PEDIR SLOT");
-    const soltar = lista.find((e) => e.operacion === "DESCONECTAR" || e.operacion === "LIBERAR SLOT");
+    const encola = lista.find((e) => e.evento === "en_cola");
+    const entra = lista.find((e) => e.evento === "entra");
+    const rechazo = lista.find((e) => e.evento === "rechazado");
+    const soltar = lista.find((e) => e.evento === "sale");
+    const primero = encola || entra || rechazo;
     let barras = "";
-    if (pedir) {
-      barras += seg(pedir.t_solicitud, pedir.t, "pidiendo",
-        `Pidiendo entrar (${pedir.t_solicitud.toFixed(3)} s → ${pedir.t.toFixed(3)} s)`);
-      if (pedir.evento === "rechazado") {
-        barras += `<div class="marca-rechazo" style="left:${pct(pedir.t)}" title="Rechazado">✕</div>`;
-      } else if (soltar) {
-        barras += seg(pedir.t, soltar.t_solicitud, pedir.pisado_a ? "usando mal" : "usando",
-          pedir.pisado_a ? `Descargando (pisó a ${pedir.pisado_a})` : "Descargando");
+    if (primero) {
+      barras += seg(primero.t_solicitud, primero.t, "pidiendo",
+        `Pidiendo entrar (${primero.t_solicitud.toFixed(3)} s → ${primero.t.toFixed(3)} s)`);
+      if (encola && entra) {
+        barras += seg(encola.t, entra.t_solicitud, "en-cola",
+          `Esperando en la cola (${encola.t.toFixed(3)} s → ${entra.t_solicitud.toFixed(3)} s)`);
+        barras += seg(entra.t_solicitud, entra.t, "pidiendo", "Saliendo de la cola y entrando");
+      }
+      if (rechazo) {
+        barras += `<div class="marca-rechazo" style="left:${pct(rechazo.t)}" title="Rechazado">✕</div>`;
+      } else if (entra && soltar) {
+        barras += seg(entra.t, soltar.t_solicitud, entra.pisado_a ? "usando mal" : "usando",
+          entra.pisado_a ? `Descargando (pisó a ${entra.pisado_a})` : "Descargando");
         barras += seg(soltar.t_solicitud, soltar.t, "saliendo", "Liberando su lugar");
       }
     }
-    const hilo = pedir ? `Hilo ${pedir.hilo_id}` : "";
+    const hilo = primero ? `Hilo ${primero.hilo_id}` : "";
     filas += `<div class="lt-fila"><div class="lt-nombre">Cliente ${esc(c)}<small>${hilo}</small></div>` +
       `<div class="lt-pista">${barras}</div></div>`;
   }
@@ -351,7 +420,8 @@ function htmlLineaTiempo(r) {
       <div class="lt-fila"><div></div><div class="lt-eje">${eje}</div></div>
     </div>
     <div class="leyenda">
-      <span><i style="background:repeating-linear-gradient(45deg,var(--aviso),var(--aviso) 4px,transparent 4px,transparent 7px)"></i>Pidiendo entrar / esperando turno</span>
+      <span><i style="background:repeating-linear-gradient(45deg,var(--aviso),var(--aviso) 4px,transparent 4px,transparent 7px)"></i>Pidiendo entrar / esperando el Lock</span>
+      <span><i style="background:var(--cola)"></i>Esperando en la cola</span>
       <span><i style="background:var(--ok)"></i>Descargando</span>
       <span><i style="background:var(--mal)"></i>Descargando en un slot pisado</span>
       <span><i style="background:var(--info)"></i>Liberando su lugar</span>
@@ -376,8 +446,8 @@ async function compararTodo() {
       return `<tr class="${r.problemas.length ? "fila-mal" : ""}">
         <td><b>${esc(r.titulo)}</b></td>
         <td class="${r.pico > cap ? "txt-mal" : ""}"><b>${r.pico}</b> / ${cap}</td>
-        <td>${r.admitidos}</td>
-        <td>${r.rechazados}</td>
+        <td class="${r.no_atendidos ? "txt-mal" : ""}">${r.admitidos} / ${r.clientes}</td>
+        <td>${r.con_sync ? `${r.encolados} (máx. ${r.pico_cola} a la vez)` : "-"}</td>
         <td class="${r.pisados ? "txt-mal" : ""}">${complejo ? r.pisados : "-"}</td>
         <td class="${mbMal ? "txt-mal" : ""}">${complejo ? `${r.mb_registrados} / ${r.mb_reales}` : "-"}</td>
         <td><code>${esc(textoEstado(r.estado_final, r.tipo))}</code></td>
@@ -387,14 +457,15 @@ async function compararTodo() {
     $("#tabla-comparacion").innerHTML = `
       <p>Se ejecutaron los 4 escenarios con capacidad <b>${cap}</b> y <b>${datos.clientes}</b> clientes.</p>
       <div class="tabla-scroll"><table>
-        <thead><tr><th>Escenario</th><th>Máx. a la vez / límite</th><th>Atendidos</th><th>Rechazados</th>
+        <thead><tr><th>Escenario</th><th>Máx. a la vez / límite</th><th>Atendidos</th><th>Esperaron en cola</th>
           <th>Pisados</th><th>MB registrados / reales</th><th>Estado final del recurso</th><th>Resultado</th></tr></thead>
         <tbody>${filas}</tbody>
       </table></div>
       <div class="explicacion con" style="margin-top:14px">
         <p><b>Conclusión:</b> sin control, varios clientes ocupan el servidor al mismo tiempo y se supera
-        el límite (o se pierden datos). Con Lock, el límite se respeta siempre: los que sobran son
-        rechazados en lugar de sobrecargar el servidor.</p>
+        el límite (o se pierden datos). Con Lock, el límite se respeta siempre: los que sobran esperan
+        en una cola y entran en orden cuando se libera un lugar, así que todos son atendidos sin
+        sobrecargar el servidor.</p>
       </div>`;
     $("#comparacion").hidden = false;
     $("#comparacion").scrollIntoView({ behavior: "smooth", block: "start" });

@@ -45,16 +45,24 @@ ESCENARIOS = {
         "antes": [
             "Mismo servidor (máximo {cap}) y los mismos {n} clientes llegando juntos.",
             "Ahora hay un PORTERO (threading.Lock): solo un cliente a la vez puede mirar "
-            "el contador y ocupar su lugar. Los demás esperan su turno.",
+            "el contador y ocupar su lugar.",
+            "Los que llegan con el servidor lleno NO se van: se forman en una COLA DE ESPERA "
+            "(el primero que llega es el primero en entrar) y entran apenas se libera un lugar.",
             "",
-            "QUÉ OBSERVAR: el contador nunca pasa de {cap}. Los que llegan con el servidor "
-            "lleno son RECHAZADOS, y eso es lo correcto.",
-            "Fíjate en el tiempo: ahora los clientes entran de a uno, no todos juntos.",
+            "QUÉ OBSERVAR: el contador nunca pasa de {cap}; cada vez que alguien sale, el "
+            "primero de la cola entra en su lugar (sale uno, entra uno) y al final los {n} "
+            "clientes fueron atendidos.",
         ],
         "porque": [
             "El Lock hace que 'mirar si hay lugar' y 'ocupar el lugar' sean un solo paso: "
-            "ningún otro cliente puede meterse en medio.",
-            "Por eso el servidor nunca supera su límite.",
+            "ningún otro cliente puede meterse en medio. Por eso el servidor nunca supera "
+            "su límite.",
+            "",
+            "Cuando el servidor está lleno, el hilo deja un TICKET en la cola y se duerme "
+            "(Event.wait()) fuera del Lock. Cuando un cliente sale, no deja su lugar libre: "
+            "se lo TRANSFIERE directamente al primero de la cola dentro de la misma sección "
+            "crítica y lo despierta (Event.set()). Así nadie puede colarse y el lugar nunca "
+            "queda vacío mientras haya alguien esperando.",
         ],
     },
     "complejo-sin": {
@@ -86,13 +94,21 @@ ESCENARIOS = {
         "antes": [
             "Mismo servidor con {cap} ventanillas y los mismos {n} clientes.",
             "Ahora un Lock protege la búsqueda de ventanilla libre y la suma del total de MB.",
+            "Si todas las ventanillas están ocupadas, el cliente espera en una COLA y, cuando "
+            "alguien termina, recibe directamente la ventanilla que este deja.",
             "",
-            "QUÉ OBSERVAR: cada cliente tiene su propia ventanilla, nadie pisa a nadie y el "
-            "total de MB coincide exactamente con lo descargado.",
+            "QUÉ OBSERVAR: cada cliente tiene su propia ventanilla, nadie pisa a nadie, la "
+            "cola se vacía en orden (libera uno, entra uno) y el total de MB coincide "
+            "exactamente con lo descargado.",
         ],
         "porque": [
             "Con el Lock, buscar una ventanilla libre y ocuparla es un solo paso, y sumar al "
             "total también: nadie lee datos viejos ni pisa a otro cliente.",
+            "",
+            "Los que no encontraron ventanilla dejaron un TICKET en la cola y esperaron "
+            "dormidos (Event.wait()). Cada vez que alguien liberó un slot, se lo TRANSFIRIÓ "
+            "directamente al primero de la fila dentro de la misma sección crítica y lo "
+            "despertó (Event.set()): el slot nunca quedó vacío con gente esperando.",
         ],
     },
 }
@@ -122,6 +138,8 @@ def detectar_problemas(r, maximo):
                          f"del registro.")
     if r.get("contador_final", 0) != 0:
         problemas.append(f"Al terminar, el contador quedó en {r['contador_final']} y debería ser 0.")
+    if r.get("no_atendidos"):
+        problemas.append(f"{r['no_atendidos']} cliente(s) nunca fueron atendidos.")
     return problemas
 
 
@@ -129,9 +147,11 @@ def explicacion(esc, r, cap, n):
     """Texto de '¿Por qué pasó esto?' según el resultado obtenido."""
     if r["problemas"] or esc["con_sync"]:
         porque = formatear(esc["porque"], cap, n)
-        if esc["con_sync"] and r["rechazados"]:
-            porque += ["", f"Los {r['rechazados']} rechazados NO son un error: llegaron cuando "
-                           "el servidor estaba lleno y se les avisó."]
+        if esc["con_sync"] and r["encolados"]:
+            porque += ["", f"En esta ejecución {r['encolados']} cliente(s) esperaron en la cola "
+                           f"(como máximo {r['pico_cola']} a la vez; la espera más larga fue de "
+                           f"{r['espera_max']:.2f} s). Ninguno fue rechazado: los {n} clientes "
+                           f"fueron atendidos."]
         return porque
     if n <= cap:
         return [f"Hay {n} clientes y {cap} lugares: no alcanzan para superar el límite.",
@@ -170,6 +190,7 @@ class Pruebas:
         _ejecutar_hilos(hilos)
 
         r = servidor.resumen()
+        r["no_atendidos"] = n - r["admitidos"]
         r["estado_final"] = servidor.estado()
         if esc["tipo"] == "basico":
             r["contador_final"] = servidor.conexiones_activas

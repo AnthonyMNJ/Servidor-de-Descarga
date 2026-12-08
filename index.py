@@ -69,14 +69,15 @@ def explicar(pruebas):
         f"Imagina una SALA CON {cap} SILLAS y {n} PERSONAS que llegan a la vez:",
         "  • Sin portero: todas miran la sala al mismo tiempo, ven sillas libres y "
         f"entran juntas. Resultado: {n} personas para {cap} sillas (SOBRECUPO).",
-        "  • Con portero: deja pasar de a UNA persona; cuando las sillas se llenan, a "
-        "las demás les dice 'está lleno'.",
+        "  • Con portero: deja pasar de a UNA persona; cuando las sillas se llenan, las "
+        "demás hacen FILA y entran en orden apenas se desocupa una silla.",
     ])
     print()
     caja("LO MISMO, EN EL PROGRAMA", [
         "Sala con sillas     ->  el servidor y su límite (MAX_CAPACIDAD)",
         "Cada persona        ->  un cliente (un hilo / thread)",
         "El portero          ->  threading.Lock() (exclusión mutua)",
+        "La fila             ->  cola FIFO de tickets + traspaso directo del lugar",
         "Mirar y sentarse    ->  sección crítica (consultar, validar, actualizar)",
         "Entrar sin control  ->  condición de carrera (race condition)",
     ])
@@ -113,12 +114,19 @@ def ejecutar_escenario(pruebas, clave):
     problemas = r["problemas"]
 
     # --- Resultado ---
+    atendidos = f"{r['admitidos']} de {n}"
     lineas = [
         f"Límite del servidor:            {cap} a la vez",
         f"Máximo de clientes a la vez:    {_valor(r['pico'], r['pico'] > cap)}",
-        f"Clientes atendidos:             {r['admitidos']}",
-        f"Clientes rechazados:            {r['rechazados']}",
+        f"Clientes atendidos:             {_valor(atendidos, r['no_atendidos'] > 0)}",
     ]
+    if esc["con_sync"]:
+        lineas += [
+            f"Esperaron en la cola:           {r['encolados']} (máximo {r['pico_cola']} a la vez)",
+            f"Espera más larga en la cola:    {r['espera_max']:.2f} s",
+        ]
+    elif r["rechazados"]:
+        lineas.append(f"Clientes rechazados:            {r['rechazados']}")
     if esc["tipo"] == "complejo":
         lineas += [
             f"Clientes que pisaron a otro:    {_valor(r['pisados'], r['pisados'] > 0)}",
@@ -162,8 +170,8 @@ def comparar(pruebas):
                 ("Básico" if not complejo else "Complejo")
                 + (" CON Lock" if esc["con_sync"] else " SIN control"),
                 _valor(r["pico"], r["pico"] > cap),
-                str(r["admitidos"]),
-                str(r["rechazados"]),
+                _valor(f"{r['admitidos']}/{pruebas.num_clientes}", r["no_atendidos"] > 0),
+                str(r["encolados"]) if esc["con_sync"] else "-",
                 _valor(r["pisados"], r["pisados"] > 0) if complejo else "-",
                 _valor(mb, complejo and r["mb_registrados"] != r["mb_reales"]),
                 color("✘ PROBLEMA", ROJO, NEGRITA) if r["problemas"] else color("✔ CORRECTO", VERDE, NEGRITA),
@@ -172,13 +180,14 @@ def comparar(pruebas):
         silenciar(False)
 
     print()
-    tabla(["Escenario", "Máx. a la vez", "Atendidos", "Rechazados",
+    tabla(["Escenario", "Máx. a la vez", "Atendidos", "En cola",
            "Pisados", "MB anotados", "Resultado"], filas)
     print()
     caja("CONCLUSIÓN", [
         "Sin control, varios clientes ocupan el servidor al mismo tiempo y se supera el "
         "límite (o se pierden datos). Con Lock, el límite se respeta siempre: los que "
-        "sobran son rechazados en lugar de sobrecargar el servidor.",
+        "sobran esperan en una cola y entran en orden cuando se libera un lugar, así que "
+        "todos son atendidos sin sobrecargar el servidor.",
     ])
     pausa("Presione Enter para volver al menú...")
 

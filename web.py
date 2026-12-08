@@ -121,10 +121,17 @@ class Manejador(BaseHTTPRequestHandler):
         sys.stderr.write("  [web] " + (formato % args) + "\n")
 
 
+class ServidorWeb(ThreadingHTTPServer):
+    # En Windows, "reuse address" deja que DOS servidores usen el mismo puerto
+    # (y el navegador termina hablando con el viejo). Lo desactivamos para que,
+    # si el puerto ya está ocupado, se salte al siguiente.
+    allow_reuse_address = sys.platform != "win32"
+
+
 def iniciar_servidor():
     for puerto in range(PUERTO_INICIAL, PUERTO_INICIAL + 20):
         try:
-            return ThreadingHTTPServer((HOST, puerto), Manejador)
+            return ServidorWeb((HOST, puerto), Manejador)
         except OSError:
             continue  # puerto ocupado: se prueba el siguiente
     raise SystemExit("No se encontró un puerto libre entre 8000 y 8019.")

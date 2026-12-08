@@ -1,8 +1,11 @@
 import threading
 import time
 import random
+from collections import deque
 
-from interfaz import RegistroEventos, barra_capacidad, color, habilitar_colores, AMARILLO, AZUL, GRIS
+from cola_espera import TicketEspera
+from interfaz import (RegistroEventos, barra_capacidad, color, habilitar_colores, texto_cola,
+                      AMARILLO, AZUL, GRIS)
 
 
 class _VistaServidorComplejo(RegistroEventos):
@@ -22,7 +25,7 @@ class _VistaServidorComplejo(RegistroEventos):
 
     def _texto_estado(self, estado):
         slots = "|".join(c or "--" for c in estado["slots"])
-        return f"[{slots}] {estado['total_mb']} MB"
+        return f"[{slots}] {estado['total_mb']} MB" + texto_cola(estado)
 
     def _texto_extra(self, e):
         return (f"\n{' ' * 8}" + color("Clientes descargando: ", GRIS)
@@ -104,10 +107,18 @@ class DownloadServerManagerConSync(_VistaServidorComplejo):
             "slots": {i: None for i in range(self.MAX_CAPACIDAD)},
             "total_bytes_servidos": 0
         }
-        # Mecanismo de exclusión mutua para proteger slots y total_bytes_servidos
+        # Cola de espera FIFO de tickets: clientes que llegaron sin slots libres
+        # (nadie es rechazado). Ver cola_espera.py
+        self.cola_espera = deque()
+        # Mecanismo de exclusión mutua para proteger slots, total_bytes_servidos y la cola
         self._lock = threading.Lock()
         # Bitácora solo para registrar y mostrar (no forma parte del recurso compartido)
         self._iniciar_registro()
+
+    def estado(self):
+        estado = super().estado()
+        estado["cola"] = [ticket.cliente_id for ticket in self.cola_espera]
+        return estado
 
     def request_slot(self, hilo_id, cliente_id, archivo, tamano_bytes) -> int:
         t_solicitud = self._ahora()  # momento en que el hilo pide (puede esperar el Lock)
@@ -115,29 +126,40 @@ class DownloadServerManagerConSync(_VistaServidorComplejo):
         with self._lock:
             antes = self.estado()  # (solo registro)
             # --- INICIO SECCIÓN CRÍTICA (Protegida) ---
-            for slot_id in range(self.MAX_CAPACIDAD):
-                if self.estado_servidor["slots"][slot_id] is None:
-                    time.sleep(0.05)
+            # 1. Consulta y validación: busca un slot en None (si nadie está esperando antes)
+            if not self.cola_espera:
+                for slot_id in range(self.MAX_CAPACIDAD):
+                    if self.estado_servidor["slots"][slot_id] is None:
+                        time.sleep(0.05)
 
-                    # (Solo registro) misma verificación que en la versión sin sincronizar
-                    anterior = self.estado_servidor["slots"][slot_id]
-                    pisado_a = anterior["cliente_id"] if anterior else None
+                        # (Solo registro) misma verificación que en la versión sin sincronizar
+                        anterior = self.estado_servidor["slots"][slot_id]
+                        pisado_a = anterior["cliente_id"] if anterior else None
 
-                    self.estado_servidor["slots"][slot_id] = {
-                        "hilo_id": hilo_id,
-                        "cliente_id": cliente_id,
-                        "archivo": archivo,
-                        "tamano_bytes": tamano_bytes
-                    }
-                    resultado = f"OCUPÓ SLOT {slot_id}" + (f" ¡PISÓ a {pisado_a}!" if pisado_a else "")
-                    self._registrar("PEDIR SLOT", cliente_id, t_solicitud, antes, resultado, "entra",
-                                    slot=slot_id, archivo=archivo, pisado_a=pisado_a)
-                    return slot_id
+                        # 2. Actualización
+                        self.estado_servidor["slots"][slot_id] = {
+                            "hilo_id": hilo_id,
+                            "cliente_id": cliente_id,
+                            "archivo": archivo,
+                            "tamano_bytes": tamano_bytes
+                        }
+                        resultado = f"OCUPÓ SLOT {slot_id}" + (f" ¡PISÓ a {pisado_a}!" if pisado_a else "")
+                        self._registrar("PEDIR SLOT", cliente_id, t_solicitud, antes, resultado, "entra",
+                                        slot=slot_id, archivo=archivo, pisado_a=pisado_a)
+                        return slot_id
 
-            self._registrar("PEDIR SLOT", cliente_id, t_solicitud, antes,
-                            "RECHAZADO (sin slots libres)", "rechazado", archivo=archivo)
-            return -1
+            # Sin slots libres: deja su ticket al final de la cola
+            ticket = TicketEspera(cliente_id, hilo_id, archivo=archivo, tamano_bytes=tamano_bytes)
+            self.cola_espera.append(ticket)
+            ticket.t_cola = self._registrar("PEDIR SLOT", cliente_id, t_solicitud, antes,
+                                            f"EN COLA (posición {len(self.cola_espera)})", "en_cola",
+                                            archivo=archivo)["t"]
             # --- FIN SECCIÓN CRÍTICA (Se libera automáticamente el cerrojo) ---
+
+        # 3. Fuera del Lock: el hilo duerme (sin consumir CPU ni bloquear a los demás) hasta
+        #    que un cliente que termina le TRANSFIERA su slot (ver release_slot).
+        ticket.atendido.wait()
+        return ticket.slot
 
     def release_slot(self, slot_id, cliente_id, bytes_transferidos):
         t_solicitud = self._ahora()
@@ -149,10 +171,36 @@ class DownloadServerManagerConSync(_VistaServidorComplejo):
             time.sleep(0.03)
             self.estado_servidor["slots"][slot_id] = None
             self.estado_servidor["total_bytes_servidos"] = trafico_actual + bytes_transferidos
-            self._registrar("LIBERAR SLOT", cliente_id, t_solicitud, antes,
-                            f"LIBERÓ SLOT {slot_id} (+{bytes_transferidos} MB)", "sale",
-                            slot=slot_id, mb=bytes_transferidos)
+            siguiente = self.cola_espera[0] if self.cola_espera else None
+            resultado = f"LIBERÓ SLOT {slot_id} (+{bytes_transferidos} MB)"
+            if siguiente:
+                resultado += f" → se lo pasa a {siguiente}"
+            self._registrar("LIBERAR SLOT", cliente_id, t_solicitud, antes, resultado, "sale",
+                            slot=slot_id, mb=bytes_transferidos,
+                            pasa_a=str(siguiente) if siguiente else None)
+            # Transferencia directa: si alguien espera, el slot pasa al primero de la cola
+            # DENTRO de esta misma sección crítica, así ningún otro hilo puede colarse.
+            if siguiente:
+                self._transferir_slot(slot_id, cliente_id)
             # --- FIN SECCIÓN CRÍTICA ---
+
+    def _transferir_slot(self, slot_id, de_cliente):
+        """Entrega el slot recién liberado al primero de la cola (se llama con el Lock tomado)."""
+        t_inicio, antes = self._ahora(), self.estado()  # (solo registro)
+        ticket = self.cola_espera.popleft()
+        self.estado_servidor["slots"][slot_id] = {
+            "hilo_id": ticket.hilo_id,
+            "cliente_id": ticket.cliente_id,
+            **ticket.datos,
+        }
+        ticket.slot = slot_id
+        espero = round(self._ahora() - ticket.t_cola, 3)
+        self._registrar("PEDIR SLOT", ticket.cliente_id, t_inicio, antes,
+                        f"SALIÓ DE LA COLA → OCUPÓ SLOT {slot_id} (de {de_cliente}, esperó {espero:.2f} s)",
+                        "entra", hilo_id=ticket.hilo_id, slot=slot_id,
+                        archivo=ticket.datos["archivo"], desde_cola=True, espero=espero,
+                        recibe_de=str(de_cliente))
+        ticket.atendido.set()  # despierta SOLO a ese hilo: ya tiene su slot asignado
 
 
 # ====================================================

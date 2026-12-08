@@ -23,6 +23,7 @@ VERDE = "\033[92m"
 AMARILLO = "\033[93m"
 AZUL = "\033[94m"
 CIAN = "\033[96m"
+MAGENTA = "\033[95m"
 GRIS = "\033[90m"
 
 _ANSI = re.compile(r"\033\[[0-9;]*m")
@@ -93,6 +94,14 @@ def barra_capacidad(activas, maximo):
     return texto
 
 
+def texto_cola(estado):
+    """Cola de espera del servidor (solo existe en las versiones con Lock)."""
+    cola = estado.get("cola")
+    if not cola:
+        return ""
+    return color("  Cola: [" + ", ".join(str(c) for c in cola) + "]", MAGENTA)
+
+
 def caja(titulo, lineas=(), estilo=CIAN, ancho=78):
     """Imprime un recuadro con título. Las líneas largas sin color se ajustan solas."""
     interior = ancho - 4
@@ -135,7 +144,7 @@ def tabla(encabezados, filas):
 # ==========================================
 # REGISTRO DE OPERACIONES (bitácora de los hilos)
 # ==========================================
-_COLOR_EVENTO = {"entra": VERDE, "sale": CIAN, "rechazado": AMARILLO}
+_COLOR_EVENTO = {"entra": VERDE, "sale": CIAN, "rechazado": AMARILLO, "en_cola": MAGENTA}
 
 
 class RegistroEventos:
@@ -174,18 +183,20 @@ class RegistroEventos:
     def _texto_extra(self, evento):
         return ""
 
-    def _registrar(self, operacion, cliente_id, t_solicitud, antes, resultado, evento, **datos):
-        hilo = threading.current_thread()
+    def _registrar(self, operacion, cliente_id, t_solicitud, antes, resultado, evento,
+                   hilo_id=None, **datos):
+        # hilo_id se indica cuando un hilo registra la operación de OTRO
+        # (en la transferencia directa, el que sale registra la entrada del que esperaba)
         e = {
             "t_solicitud": t_solicitud,      # cuándo el hilo pidió la operación
             "t": self._ahora(),              # cuándo terminó la operación
-            "hilo_id": hilo.ident,
+            "hilo_id": hilo_id or threading.get_ident(),
             "cliente": cliente_id,
             "operacion": operacion,
             "antes": antes,
             "resultado": resultado,
             "despues": self.estado(),
-            "evento": evento,                # entra / sale / rechazado
+            "evento": evento,                # entra / sale / rechazado / en_cola
             **datos,
         }
         self.historial.append(e)
@@ -218,6 +229,8 @@ class RegistroEventos:
     def resumen(self):
         """Cifras finales de la prueba, calculadas a partir de la bitácora."""
         dentro = pico = admitidos = rechazados = pisados = mb = 0
+        en_cola = pico_cola = encolados = 0
+        esperas = []
         for e in self.historial:
             if e["evento"] == "entra":
                 admitidos += 1
@@ -225,15 +238,26 @@ class RegistroEventos:
                 pico = max(pico, dentro)
                 if e.get("pisado_a"):
                     pisados += 1
+                if e.get("desde_cola"):
+                    en_cola -= 1
+                    esperas.append(e["espero"])
             elif e["evento"] == "sale":
                 dentro -= 1
                 mb += e.get("mb", 0)
             elif e["evento"] == "rechazado":
                 rechazados += 1
+            elif e["evento"] == "en_cola":
+                encolados += 1
+                en_cola += 1
+                pico_cola = max(pico_cola, en_cola)
         return {
             "pico": pico,
             "admitidos": admitidos,
             "rechazados": rechazados,
             "pisados": pisados,
             "mb_reales": mb,
+            "encolados": encolados,            # clientes que tuvieron que esperar en la cola
+            "pico_cola": pico_cola,            # el largo máximo que tuvo la cola
+            "espera_max": max(esperas, default=0),
+            "espera_promedio": round(sum(esperas) / len(esperas), 3) if esperas else 0,
         }

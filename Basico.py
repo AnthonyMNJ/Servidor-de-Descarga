@@ -1,8 +1,11 @@
 import threading
 import time
 import random
+from collections import deque
 
-from interfaz import RegistroEventos, barra_capacidad, color, habilitar_colores, AMARILLO, AZUL
+from cola_espera import TicketEspera
+from interfaz import (RegistroEventos, barra_capacidad, color, habilitar_colores, texto_cola,
+                      AMARILLO, AZUL)
 
 
 class _VistaServidorBasico(RegistroEventos):
@@ -12,7 +15,7 @@ class _VistaServidorBasico(RegistroEventos):
         return {"conexiones_activas": self.conexiones_activas, "max": self.MAX_CAPACIDAD}
 
     def _texto_estado(self, estado):
-        return barra_capacidad(estado["conexiones_activas"], self.MAX_CAPACIDAD)
+        return barra_capacidad(estado["conexiones_activas"], self.MAX_CAPACIDAD) + texto_cola(estado)
 
 
 # 1. RECURSO TIPO BÁSICO - SIN SINCRONIZAR
@@ -63,9 +66,17 @@ class BasicServerConSync(_VistaServidorBasico):
     def __init__(self, max_capacidad=3):
         self.MAX_CAPACIDAD = max_capacidad
         self.conexiones_activas = 0
-        self._lock = threading.Lock() # Mecanismo de exclusión mutua
+        # Cola de espera FIFO de tickets: clientes que llegaron con el servidor lleno
+        # (nadie es rechazado). Ver cola_espera.py
+        self.cola_espera = deque()
+        self._lock = threading.Lock() # Mecanismo de exclusión mutua (protege contador y cola)
         # Bitácora solo para registrar y mostrar (no forma parte del recurso compartido)
         self._iniciar_registro()
+
+    def estado(self):
+        estado = super().estado()
+        estado["cola"] = [ticket.cliente_id for ticket in self.cola_espera]
+        return estado
 
     def conectar(self, cliente_id):
         t_solicitud = self._ahora()  # momento en que el hilo pide entrar (puede esperar el Lock)
@@ -73,15 +84,25 @@ class BasicServerConSync(_VistaServidorBasico):
         with self._lock:
             antes = self.estado()  # (solo registro)
             # --- INICIO SECCIÓN CRÍTICA (Protegida) ---
-            if self.conexiones_activas < self.MAX_CAPACIDAD:
+            # 1. Consulta y validación: hay lugar y nadie está esperando antes
+            if self.conexiones_activas < self.MAX_CAPACIDAD and not self.cola_espera:
                 time.sleep(0.05)
+                # 2. Actualización
                 self.conexiones_activas += 1
                 self._registrar("CONECTAR", cliente_id, t_solicitud, antes, "ENTRÓ", "entra")
                 return True
-            else:
-                self._registrar("CONECTAR", cliente_id, t_solicitud, antes, "RECHAZADO (lleno)", "rechazado")
-                return False
+
+            # Servidor lleno: deja su ticket al final de la cola
+            ticket = TicketEspera(cliente_id, threading.get_ident())
+            self.cola_espera.append(ticket)
+            ticket.t_cola = self._registrar("CONECTAR", cliente_id, t_solicitud, antes,
+                                            f"EN COLA (posición {len(self.cola_espera)})", "en_cola")["t"]
             # --- FIN SECCIÓN CRÍTICA (Se libera el Lock automáticamente al salir del bloque) ---
+
+        # 3. Fuera del Lock: el hilo duerme (sin consumir CPU ni bloquear a los demás) hasta
+        #    que un cliente que sale le TRANSFIERA su lugar (ver desconectar).
+        ticket.atendido.wait()
+        return True
 
     def desconectar(self, cliente_id):
         t_solicitud = self._ahora()
@@ -90,8 +111,27 @@ class BasicServerConSync(_VistaServidorBasico):
             # --- INICIO SECCIÓN CRÍTICA (Protegida) ---
             time.sleep(0.02)
             self.conexiones_activas -= 1
-            self._registrar("DESCONECTAR", cliente_id, t_solicitud, antes, "SALIÓ", "sale")
+            siguiente = self.cola_espera[0] if self.cola_espera else None
+            resultado = f"SALIÓ → le pasa su lugar a {siguiente}" if siguiente else "SALIÓ"
+            self._registrar("DESCONECTAR", cliente_id, t_solicitud, antes, resultado, "sale",
+                            pasa_a=str(siguiente) if siguiente else None)
+            # Transferencia directa: si alguien espera, el lugar pasa al primero de la cola
+            # DENTRO de esta misma sección crítica, así ningún otro hilo puede colarse.
+            if siguiente:
+                self._transferir_lugar(cliente_id)
             # --- FIN SECCIÓN CRÍTICA ---
+
+    def _transferir_lugar(self, de_cliente):
+        """Entrega el lugar recién liberado al primero de la cola (se llama con el Lock tomado)."""
+        t_inicio, antes = self._ahora(), self.estado()  # (solo registro)
+        ticket = self.cola_espera.popleft()
+        self.conexiones_activas += 1
+        espero = round(self._ahora() - ticket.t_cola, 3)
+        self._registrar("CONECTAR", ticket.cliente_id, t_inicio, antes,
+                        f"SALIÓ DE LA COLA → ENTRÓ (lugar de {de_cliente}, esperó {espero:.2f} s)",
+                        "entra", hilo_id=ticket.hilo_id, desde_cola=True, espero=espero,
+                        recibe_de=str(de_cliente))
+        ticket.atendido.set()  # despierta SOLO a ese hilo: ya tiene su lugar asignado
 
 
 
