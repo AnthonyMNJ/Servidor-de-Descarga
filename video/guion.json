@@ -1,0 +1,57 @@
+{
+  "titulo": "Simulador de Servidor de Descargas",
+  "integrantes": "Anthony Martínez · Jorge Medina",
+  "curso": "Sistemas Operativos · UEES",
+  "palabras_por_segundo": 2.6,
+  "bloques": [
+    {
+      "id": "01",
+      "nombre": "Presentación",
+      "consigna": "2. Nombre del proyecto y situación que resuelve",
+      "pantalla": "Tarjeta de título con el nombre del proyecto y los integrantes.",
+      "texto": "Somos Anthony Martínez y Jorge Medina, y este es nuestro Simulador de Servidor de Descargas. Un servidor solo puede atender unas pocas descargas a la vez. ¿Qué pasa si muchos clientes, que aquí son hilos, llegan al mismo tiempo?"
+    },
+    {
+      "id": "02",
+      "nombre": "La interfaz y las 4 versiones",
+      "consigna": "3 a 7. Interfaz y acceso a las cuatro versiones",
+      "pantalla": "Página web: se eligen Básico/Complejo y Sin/Con control; cambia el cuadro “¿Qué va a pasar?”.",
+      "texto": "En la página web elegimos el tipo de recurso, básico o complejo, y si hay sincronización o no. Combinando esas opciones accedemos a las cuatro versiones. Usamos un límite de tres lugares y seis clientes."
+    },
+    {
+      "id": "03",
+      "nombre": "Básico sin sincronización",
+      "consigna": "4 y 8. El problema",
+      "pantalla": "Básico SIN control: el contador pasa de 3, aparece ¡SOBRECUPO! y el veredicto ✘ PROBLEMA.",
+      "texto": "Primero, el recurso básico sin sincronización: un contador de conexiones. Todos los hilos leen el contador a la vez, ven que hay lugar y entran. El servidor queda en sobrecupo: es una condición de carrera."
+    },
+    {
+      "id": "04",
+      "nombre": "Básico con mutex",
+      "consigna": "5 y 8. La solución",
+      "pantalla": "Básico CON Lock: cola de espera, “le pasa su lugar a…”, el contador nunca pasa de 3.",
+      "texto": "Ahora con un mutex, threading punto Lock: solo un hilo a la vez revisa y cambia el contador. Los que encuentran el servidor lleno esperan en una cola, y cuando uno sale, le pasa su lugar al primero de la fila. Nunca se pasa de tres."
+    },
+    {
+      "id": "05",
+      "nombre": "Complejo sin y con sincronización",
+      "consigna": "6 y 7. Recurso complejo",
+      "pantalla": "Complejo SIN control: un cliente pisa a otro y faltan MB. Luego Complejo CON Lock: 500 de 500 MB.",
+      "texto": "El recurso complejo guarda los slots de descarga y el total de bytes servidos. Sin control, un cliente pisa el slot de otro y se registran menos megas de los reales. Con el Lock, todo cuadra."
+    },
+    {
+      "id": "06",
+      "nombre": "Recurso compartido, sección crítica y comparación",
+      "consigna": "8. Recurso compartido, sección crítica y comparación",
+      "pantalla": "Tarjeta con el código de conectar() y el bloque with self._lock resaltado; luego la tabla “Comparar los 4 escenarios”.",
+      "texto": "El recurso compartido es el contador, o los slots con el total de bytes. La sección crítica es leer, verificar y actualizar ese recurso, por eso va dentro del Lock. La comparación lo confirma: sin control hay errores; con Lock, todo es correcto."
+    },
+    {
+      "id": "07",
+      "nombre": "Cierre",
+      "consigna": "9. Principal beneficio",
+      "pantalla": "Tarjeta de cierre con los tres beneficios.",
+      "texto": "El principal beneficio de la exclusión mutua: el servidor nunca supera su capacidad, no se pierden datos y todos los clientes son atendidos en orden. ¡Gracias!"
+    }
+  ]
+}

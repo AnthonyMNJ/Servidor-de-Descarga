@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><link rel="stylesheet" href="tarjeta.css"></head>
+<body>
+  <div class="franja"></div>
+  <h2>Recurso compartido y sección crítica</h2>
+  <div class="dos">
+    <div>
+<pre><span class="k">def</span> <span class="f">conectar</span>(self, cliente_id):
+    <span class="lock"><span class="k">with</span> self._lock:</span>   <span class="c"># mutex: un hilo a la vez</span>
+<span class="sc">        <span class="c"># ---- SECCIÓN CRÍTICA ----</span>
+        <span class="k">if</span> (self.conexiones_activas &lt; self.MAX_CAPACIDAD
+                <span class="k">and not</span> self.cola_espera):
+            self.conexiones_activas += <span class="f">1</span>
+            <span class="k">return</span> True
+        ticket = TicketEspera(cliente_id, ...)
+        self.cola_espera.append(ticket)   <span class="c"># lleno: a la cola</span>
+</span>    ticket.atendido.wait()   <span class="c"># espera su turno sin el Lock</span>
+    <span class="k">return</span> True</pre>
+      <div class="nota">Extracto simplificado de <code>Basico.py</code> · <code>BasicServerConSync.conectar()</code></div>
+    </div>
+    <div>
+      <div class="caja">
+        <h3><span class="punto" style="background:var(--acento)"></span>Recurso compartido</h3>
+        <ul>
+          <li><b>Básico:</b> <code>conexiones_activas</code> (un entero)</li>
+          <li><b>Complejo:</b> los <code>slots</code> y <code>total_bytes_servidos</code></li>
+        </ul>
+      </div>
+      <div class="caja">
+        <h3><span class="punto" style="background:#5b8def"></span>Sección crítica</h3>
+        <p><b>Leer → verificar → actualizar</b> el recurso.</p>
+        <p>Sin Lock, otro hilo se mete en medio: <span style="color:var(--mal)"><b>condición de carrera</b></span>.</p>
+      </div>
+      <div class="caja" style="border-left:6px solid var(--ok)">
+        <h3><span class="punto" style="background:var(--ok)"></span><code>threading.Lock()</code></h3>
+        <p>Garantiza <b>exclusión mutua</b>: solo un hilo ejecuta la sección crítica a la vez.</p>
+      </div>
+    </div>
+  </div>
+</body></html>
